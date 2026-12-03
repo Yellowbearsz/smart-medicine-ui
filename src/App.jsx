@@ -10,6 +10,8 @@ export default function App() {
   const [onlineFlag, setOnlineFlag] = useState(false);
   const [connected, setConnected] = useState(false);
   const [lastDeviceUpdate, setLastDeviceUpdate] = useState(0);
+  const [serverOffset, setServerOffset] = useState(0);
+  const [databaseConnected, setDatabaseConnected] = useState(false);
   const [isLocked, setIsLocked] = useState(true);
   const [nextDose, setNextDose] = useState("--:--");
   const [schedules, setSchedules] = useState([]);
@@ -49,16 +51,20 @@ export default function App() {
 
           setOnlineFlag(boardOnline);
 
-          // ถ้ารับข้อมูลจาก ESP32 และ online=true -> Connected ทันที
-          if (boardOnline) {
-            setConnected(true);
-            setLastDeviceUpdate(Date.now());
-          } else {
-            setConnected(false);
-          }
+          // A cached online=true is not proof that the board is still alive.
+          const stamp = Number(data.heartbeatAt || 0);
+          const legacy = Number(data.lastSeenEpoch || 0) * 1000;
+          setLastDeviceUpdate(stamp > 0 ? stamp : legacy);
           setIsLocked(data.lockStatus === "LOCKED");
           setCabinetStatus(data.doorStatus || "-");
           setLastOpened(data.lastOpened || "-");
+        });
+
+        const unsubscribeOffset = onValue(ref(db, ".info/serverTimeOffset"), (s) => {
+          setServerOffset(Number(s.val() || 0));
+        });
+        const unsubscribeConnection = onValue(ref(db, ".info/connected"), (s) => {
+          setDatabaseConnected(s.val() === true);
         });
 
         const schedulesRef = ref(db, "smartMedicineCabinet/schedules");
@@ -77,7 +83,7 @@ export default function App() {
               time: item?.time || "--:--",
               enabled: item?.enabled === true,
             }))
-            .filter((item) => /^\d{2}:\d{2}$/.test(item.time))
+            .filter((item) => /^([01]\d|2[0-3]):[0-5]\d$/.test(item.time))
             .sort((a, b) => a.time.localeCompare(b.time));
 
           setSchedules(list);
@@ -116,6 +122,8 @@ export default function App() {
           if (oldUnsubscribe) oldUnsubscribe();
           unsubscribeSchedules();
           unsubscribeMedicines();
+          unsubscribeOffset();
+          unsubscribeConnection();
         };
       })
       .catch(() => {
@@ -130,31 +138,22 @@ export default function App() {
 
   useEffect(() => {
     const checkConnection = () => {
-      if (!onlineFlag || lastDeviceUpdate === 0) {
-        setConnected(false);
-        return;
-      }
-
-      // ESP32 ส่ง lastSeen ทุก 10 วินาที
-      // ถ้าเงียบเกิน 30 วินาที ถือว่าหลุด
-      const age = Date.now() - lastDeviceUpdate;
-
-      if (age > OFFLINE_AFTER_SECONDS * 1000) {
-        setConnected(false);
-      }
+      const age = Date.now() + serverOffset - lastDeviceUpdate;
+      setConnected(databaseConnected && onlineFlag && lastDeviceUpdate > 0 &&
+        age >= -5000 && age <= OFFLINE_AFTER_SECONDS * 1000);
     };
-
-    const timer = setInterval(checkConnection, 5000);
+    checkConnection();
+    const timer = setInterval(checkConnection, 1000);
     return () => clearInterval(timer);
-  }, [onlineFlag, lastDeviceUpdate]);
+  }, [onlineFlag, lastDeviceUpdate, serverOffset, databaseConnected]);
 
-  const unlockCabinet = async () => {
-    await set(ref(db, "smartMedicineCabinet/commands/cabinet01/lock"), "UNLOCK");
+  // Every click is distinguishable, even when the previous command is identical.
+  const sendLock = async (lock) => {
+    const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    await update(ref(db, "smartMedicineCabinet/commands/cabinet01"), { lock, requestId });
   };
-
-  const lockCabinet = async () => {
-    await set(ref(db, "smartMedicineCabinet/commands/cabinet01/lock"), "LOCK");
-  };
+  const unlockCabinet = () => sendLock("UNLOCK");
+  const lockCabinet = () => sendLock("LOCK");
 
   const getNextDose = (items) => {
     const enabled = items.filter((item) => item.enabled);
@@ -163,8 +162,8 @@ export default function App() {
       return "--:--";
     }
 
-    const now = new Date();
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    const now = new Date(Date.now() + 7 * 3600000);
+    const nowMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
 
     let best = null;
 
@@ -190,7 +189,7 @@ export default function App() {
 
     const timer = setInterval(() => {
       setNextDose(getNextDose(schedules));
-    }, 30000);
+    }, 1000);
 
     return () => clearInterval(timer);
   }, [schedules]);
@@ -661,9 +660,9 @@ export default function App() {
       return [];
     }
 
-    const now = new Date();
+    const now = new Date(Date.now() + 7 * 3600000);
     const nowMinutes =
-      now.getHours() * 60 + now.getMinutes();
+      now.getUTCHours() * 60 + now.getUTCMinutes();
 
     return enabled
       .map((item) => {
@@ -697,17 +696,11 @@ export default function App() {
       : null;
 
   // รายการยาของเวลาถัดไป
-  const nextScheduleMedicines =
-    nextSchedule
-      ? (
-          nextSchedule.medicines?.length
-            ? nextSchedule.medicines
-            : (nextSchedule.medicine || "")
-                .split(",")
-                .map((name) => name.trim())
-                .filter(Boolean)
-        )
-      : [];
+  const nextScheduleMedicines = nextSchedule
+    ? [...new Set(upcomingDoses.filter((item) => item.time === nextSchedule.time)
+        .flatMap((item) => item.medicines?.length ? item.medicines :
+          (item.medicine || "").split(",").map((name) => name.trim()).filter(Boolean)))]
+    : [];
 
   return (
     <main className="page">
